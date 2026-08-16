@@ -1,0 +1,209 @@
+# =============================================================================
+# AI 销售管理系统 — DGX Spark 本地部署 Compose（ARM64）
+# 版本基线：V4.0.0（d801337）
+# 施工分支：onprem
+#
+# 与 prod 版关键差异：
+#   - 新增 ollama 服务（GPU 声明）
+#   - api 依赖 ollama（健康后启动）
+#   - 全部 image 钉 digest（ARM64 重现性）
+#   - 端口仅 web:8080 对外（局域网）
+#   - .env.onprem 中 OPENAI_BASE_URL → http://ollama:11434/v1
+#
+# 启动：docker compose -f deploy/compose.onprem.yml --env-file /opt/ai-sales/.env up -d
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # 本地 AI 模型服务（DGX Spark 核心）
+  # ---------------------------------------------------------------------------
+  ollama:
+    image: ollama/ollama:latest@sha256:77f1a2a54460f0380f2611e1464233d9b82cb6e58afc8f60abec0061049d2d82   # 2026-08-16 ARM64 锁定（见 deploy/.digest）
+    container_name: ai-sales-ollama
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    # ARM64 + NVIDIA GPU（DGX OS 预装 nvidia-container-toolkit）
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks:
+      - ai-sales-net
+
+  # ---------------------------------------------------------------------------
+  # 业务数据
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: ankane/pgvector@sha256:956744bd14e9cbdf639c61c2a2a7c7c2c48a9c8cdd42f7de4ac034f4e96b90f8
+    container_name: ai-sales-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-aisales}
+    expose:
+      - "5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aisales} -d ${POSTGRES_DB:-aisales}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - ai-sales-net
+
+  redis:
+    image: redis:7-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2
+    container_name: ai-sales-redis
+    restart: unless-stopped
+    command: ["redis-server", "--save", "60", "1", "--appendonly", "no"]
+    expose:
+      - "6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - ai-sales-net
+
+  minio:
+    image: minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
+    container_name: ai-sales-minio
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER must be set}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set}
+    expose:
+      - "9000"
+      - "9001"
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - ai-sales-net
+
+  # ---------------------------------------------------------------------------
+  # API（依赖 ollama 健康后启动）
+  # ---------------------------------------------------------------------------
+  api:
+    build:
+      context: ..
+      dockerfile: apps/api/Dockerfile
+    container_name: ai-sales-api
+    restart: unless-stopped
+    env_file:
+      - /opt/ai-sales/.env
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      JWT_SECRET: ${JWT_SECRET}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-ollama}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-http://ollama:11434/v1}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      NODE_ENV: production
+      PORT: 3000
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      SERVICE_NAME: ${SERVICE_NAME:-ai-sales-api}
+      SERVICE_VERSION: ${SERVICE_VERSION:-4.0.0-onprem}
+    expose:
+      - "3000"
+    volumes:
+      - uploads_data:/app/apps/api/uploads
+      - logs_data:/app/apps/api/logs
+      - ai_config_data:/app/apps/api/config
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/health > /dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+    stop_grace_period: 30s
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - ai-sales-net
+
+  # ---------------------------------------------------------------------------
+  # Web（仅 8080 对局域网）
+  # ---------------------------------------------------------------------------
+  web:
+    build:
+      context: ..
+      dockerfile: apps/web/Dockerfile
+    container_name: ai-sales-web
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ > /dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - ai-sales-net
+
+volumes:
+  postgres_data:
+    name: ai-sales-onprem_postgres_data
+  redis_data:
+    name: ai-sales-onprem_redis_data
+  minio_data:
+    name: ai-sales-onprem_minio_data
+  ollama_data:
+    name: ai-sales-onprem_ollama_data
+  uploads_data:
+    name: ai-sales-onprem_uploads_data
+  logs_data:
+    name: ai-sales-onprem_logs_data
+  ai_config_data:
+    name: ai-sales-onprem_ai_config_data
+
+networks:
+  ai-sales-net:
+    name: ai-sales-onprem-net
+    driver: bridge
